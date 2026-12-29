@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from datetime import timedelta
 from typing import (
     Any,
+    Protocol,
     TypeAlias,
     cast,
 )
@@ -147,6 +148,7 @@ class Worker:
         nexus_task_poller_behavior: PollerBehavior | None = None,
         disable_payload_error_limit: bool = False,
         max_workflow_task_external_storage_concurrency: int = _DEFAULT_WORKFLOW_TASK_EXTERNAL_STORAGE_CONCURRENCY,
+        plugin_bridge: PluginBridge | None = None,
     ) -> None:
         """Create a worker to process workflows and/or activities.
 
@@ -346,6 +348,11 @@ class Worker:
                 Please report any issues you encounter with this setting or if you
                 feel the default should be changed.
                 WARNING: This setting is experimental.
+            plugin_bridge: Run this worker as a plug-in of a host that owns
+                Core (pluggable runtime). The worker never talks to the server:
+                the client only supplies namespace, data converter and
+                interceptors, and Core calls go to the bridge the plug-in
+                bridge creates. WARNING: This setting is experimental.
 
         """
         config = WorkerConfig(
@@ -395,6 +402,7 @@ class Worker:
             nexus_task_poller_behavior=nexus_task_poller_behavior,
             disable_payload_error_limit=disable_payload_error_limit,
             max_workflow_task_external_storage_concurrency=max_workflow_task_external_storage_concurrency,
+            plugin_bridge=plugin_bridge,
         )
 
         plugins_from_client = cast(
@@ -481,8 +489,13 @@ class Worker:
         _ext_storage = client_config["data_converter"].external_storage
         self._storage_drivers = list(_ext_storage.drivers) if _ext_storage else []
 
+        plugin_bridge = config.get("plugin_bridge")
         # Extract the bridge service client
-        bridge_client = _extract_bridge_client_for_worker(config["client"])  # type: ignore[reportTypedDictNotRequiredAccess]
+        bridge_client = (
+            None
+            if plugin_bridge
+            else _extract_bridge_client_for_worker(config["client"])  # type: ignore[reportTypedDictNotRequiredAccess]
+        )
 
         self._started = False
         self._shutdown_event = asyncio.Event()
@@ -494,9 +507,16 @@ class Worker:
 
         self._activity_worker: _ActivityWorker | None = None
         self._runtime = (
-            bridge_client._runtime
+            None
+            if bridge_client is None
+            else bridge_client._runtime
             or bridge_client.config.runtime
             or temporalio.runtime.Runtime.default()
+        )
+        metric_meter = (
+            plugin_bridge.metric_meter
+            if plugin_bridge
+            else self._runtime.metric_meter  # type: ignore[union-attr]
         )
         activities = config.get("activities")
         if activities:
@@ -509,7 +529,7 @@ class Worker:
                 shared_state_manager=config.get("shared_state_manager"),
                 data_converter=client_config["data_converter"],
                 interceptors=interceptors,
-                metric_meter=self._runtime.metric_meter,
+                metric_meter=metric_meter,
                 client=client,
                 encode_headers=(
                     client_config["header_codec_behavior"] == HeaderCodecBehavior.CODEC
@@ -527,7 +547,7 @@ class Worker:
                 service_handlers=nexus_service_handlers,
                 data_converter=client_config["data_converter"],
                 interceptors=interceptors,
-                metric_meter=self._runtime.metric_meter,
+                metric_meter=metric_meter,
                 executor=config.get("nexus_task_executor"),
             )
         self._workflow_worker: _WorkflowWorker | None = None
@@ -542,6 +562,8 @@ class Worker:
             )
 
             def check_activity(activity: str):
+                if plugin_bridge and activity in plugin_bridge.version_activity_types:
+                    return
                 if self._activity_worker is None:
                     raise ValueError(
                         f"Activity function {activity} "
@@ -570,7 +592,7 @@ class Worker:
                 disable_eager_activity_execution=config[
                     "disable_eager_activity_execution"
                 ],  # type: ignore[reportTypedDictNotRequiredAccess]
-                metric_meter=self._runtime.metric_meter,
+                metric_meter=metric_meter,
                 on_eviction_hook=None,
                 disable_safe_eviction=config["disable_safe_workflow_eviction"],  # type: ignore[reportTypedDictNotRequiredAccess]
                 should_enforce_versioning_behavior=should_enforce_versioning_behavior,
@@ -648,9 +670,16 @@ class Worker:
         # free it.
         # TODO(cretz): Why does this cause a test hang when an exception is
         # thrown after it?
-        assert bridge_client._bridge_client
-        self._bridge_worker = temporalio.bridge.worker.Worker.create(
-            bridge_client._bridge_client,
+        create_bridge_worker: Callable[[temporalio.bridge.worker.WorkerConfig], Any]
+        if plugin_bridge:
+            create_bridge_worker = plugin_bridge.create_worker
+        else:
+            assert bridge_client and bridge_client._bridge_client
+            core_client = bridge_client._bridge_client
+            create_bridge_worker = lambda c: temporalio.bridge.worker.Worker.create(
+                core_client, c
+            )
+        self._bridge_worker = create_bridge_worker(
             temporalio.bridge.worker.WorkerConfig(
                 namespace=config["client"].namespace,  # type: ignore[reportTypedDictNotRequiredAccess]
                 task_queue=config["task_queue"],  # type: ignore[reportTypedDictNotRequiredAccess]
@@ -753,6 +782,8 @@ class Worker:
         complete with the existing client. The new client cannot be "lazy" and
         must be using the same runtime as the current client.
         """
+        if self._config.get("plugin_bridge"):
+            raise RuntimeError("Cannot replace the client of a plug-in worker")
         bridge_client = _extract_bridge_client_for_worker(value)
         if self._runtime is not bridge_client._runtime:
             raise ValueError(
@@ -1062,6 +1093,7 @@ class WorkerConfig(TypedDict, total=False):
     nexus_task_poller_behavior: PollerBehavior | None
     disable_payload_error_limit: bool
     max_workflow_task_external_storage_concurrency: int
+    plugin_bridge: PluginBridge | None
 
 
 def _poller_behavior_to_bridge(
@@ -1234,6 +1266,36 @@ def _extract_bridge_client_for_worker(
     if bridge_client.config.lazy:
         raise RuntimeError("Lazy clients cannot be used for workers")
     return bridge_client
+
+
+class PluginBridge(Protocol):
+    """Entry point for running a worker as a plug-in of a host that owns Core.
+
+    WARNING: This API is experimental.
+    """
+
+    @property
+    def version_activity_types(self) -> Sequence[str]:
+        """Every activity type in the deployment version, in any language.
+
+        Local activities named here pass the registration check even when
+        another plug-in implements them.
+        """
+        ...
+
+    @property
+    def metric_meter(self) -> temporalio.common.MetricMeter:
+        """Metric meter for SDK metrics (the native runtime is not used)."""
+        ...
+
+    def create_worker(self, config: temporalio.bridge.worker.WorkerConfig) -> Any:
+        """Return an object with the interface of
+        :py:class:`temporalio.bridge.worker.Worker`.
+
+        The config carries the settings the host needs for its Core worker,
+        such as the nondeterminism-as-failure settings.
+        """
+        ...
 
 
 class _ShutdownRequested(RuntimeError):

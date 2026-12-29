@@ -53,6 +53,7 @@ from ._worker import (
     PollerBehavior,
     PollerBehaviorAutoscaling,
     PollerBehaviorSimpleMaximum,
+    PluginBridge,
     Worker,
     WorkerConfig,
     WorkerDeploymentConfig,
@@ -67,6 +68,7 @@ from ._workflow_instance import (
 
 __all__ = [
     # Primary types
+    "PluginBridge",
     "Worker",
     "WorkerConfig",
     "WorkerDeploymentConfig",
